@@ -306,6 +306,11 @@ impl Engine {
             scroll_y: 0.0,
             fragment_anchor: None,
             is_dark: false,
+            reduced_motion: false,
+            contrast: style::ContrastPreference::NoPreference,
+            forced_colors: false,
+            last_navigation_was_download: false,
+            file_chooser_handler: None,
             layout_cache: None,
             element_scroll_offsets: HashMap::new(),
             framebuffer: None,
@@ -542,29 +547,7 @@ impl Engine {
         body: Option<&str>,
         mut preview: impl FnMut(Framebuffer),
     ) -> i32 {
-        // Wait for author code and child realms to stop, but allow one old
-        // heap to be released in parallel. Join it by the next load or close.
-        self.retiring = self.session.take().map(js::Session::retire);
         self.prepare_navigation();
-        // A large tree can take longer to destroy than the next page takes
-        // to paint. Release it alongside navigation, retaining the stylesheet
-        // data for reuse. Join before returning so retired trees cannot pile up.
-        let large = self.layout_cache.as_ref().is_some_and(|cache| {
-            cache.styles.len() * std::mem::size_of::<style::ComputedStyle>() >= 16 * 1024 * 1024
-        });
-        if large {
-            let layout = self.layout_cache.take();
-            let previous = match &mut self.state {
-                LoadState::Loaded { doc, .. } => doc.take(),
-                _ => None,
-            };
-            return std::thread::scope(|scope| {
-                let _ = std::thread::Builder::new()
-                    .name("layout-cleanup".into())
-                    .spawn_scoped(scope, move || drop((layout, previous)));
-                self.load_url_inner(url, false, Some(&mut preview), None, body)
-            });
-        }
         self.load_url_inner(url, false, Some(&mut preview), None, body)
     }
 
@@ -689,15 +672,7 @@ impl Engine {
         }
     }
 
-    fn load_url_inner(
-        &mut self,
-        url: &str,
-        fetch_icon: bool,
-        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
-        deadline: Option<Instant>,
-        body: Option<&str>,
-    ) -> i32 {
-        let _host = self.js_context.enter();
+    fn reset_for_navigation(&mut self) {
         self.font_faces.clear();
         self.animations = Default::default();
         self.web_font_cache.begin_navigation();
@@ -721,7 +696,7 @@ impl Engine {
         self.frame_snapshots = None;
         self.frame_canvas_lists = None;
         self.frame_scroll_offsets = None;
-        self.session = None; // drop the previous page's runtime (stops its thread)
+        self.retiring = self.session.take().map(js::Session::retire);
         self.selection = None; // a new page starts with nothing selected
         js::set_active_selection(None); // and no programmatic (::selection) selection
         js::set_interaction_state(None, None);
@@ -734,12 +709,27 @@ impl Engine {
         self.verified_ipfs = false;
         self.favicon = None; // and no site icon until this page's loads
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
+    }
+
+    fn load_url_inner(
+        &mut self,
+        url: &str,
+        fetch_icon: bool,
+        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
+        deadline: Option<Instant>,
+        body: Option<&str>,
+    ) -> i32 {
+        let _host = self.js_context.enter();
+        self.last_navigation_was_download = false;
 
         // URL fixup (shared with every other shell via `net::fixup_url`): a schemeless address-bar
         // entry becomes `https://…`; authority-less schemes (`about:blank`, `data:…`) pass through.
         let fixup = match net::navigation_target(url) {
             Ok(fixup) => fixup,
-            Err(error) => return self.navigation_failed(url.to_owned(), error),
+            Err(error) => {
+                self.reset_for_navigation();
+                return self.navigation_failed(url.to_owned(), error);
+            }
         };
         let streaming = self.frame_cb.is_some();
 
@@ -750,10 +740,15 @@ impl Engine {
         let mut target = fixup.url;
         let mut prefix_styles = None;
         let mut pending_css: Option<std::thread::JoinHandle<PrefixStyles>> = None;
+        let mut reset_done = false;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
             let result = net::navigate_with_body(&target, deadline, body, &mut |chunk, hint| {
+                if !reset_done {
+                    self.reset_for_navigation();
+                    reset_done = true;
+                }
                 // Try an early screen of text, then retry at bounded prefix boundaries. The full
                 // parse will check the base URL and stylesheet list again.
                 let before = parser.bytes().len();
@@ -842,6 +837,15 @@ impl Engine {
             break (parser, result);
         };
 
+        if let Err(ref e) = result {
+            if e.category == net::DOWNLOAD_HANDOFF_CATEGORY {
+                self.last_navigation_was_download = true;
+                return 0;
+            }
+        }
+        if !reset_done {
+            self.reset_for_navigation();
+        }
         self.navigation_css = None;
         match result {
             Ok(meta) => {
@@ -1589,6 +1593,9 @@ impl Engine {
                 } else if self.animations.is_empty() {
                     if let (Some(old), Some(cache)) = (previous, self.layout_cache.as_mut()) {
                         style::set_color_scheme_dark(self.is_dark);
+                        style::set_prefers_reduced_motion(self.reduced_motion);
+                        style::set_prefers_contrast(self.contrast);
+                        style::set_forced_colors(self.forced_colors);
                         match style::restyle_edits(doc, &old, styles, &mut cache.styles) {
                             Some(false) => return false,
                             Some(true) => {
@@ -1674,6 +1681,9 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
+            style::set_prefers_reduced_motion(self.reduced_motion);
+            style::set_prefers_contrast(self.contrast);
+            style::set_forced_colors(self.forced_colors);
             let (mut computed, root_scheme_dark) =
                 patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
             self.animations

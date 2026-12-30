@@ -241,6 +241,11 @@ pub struct Engine {
     /// every Light/Dark toggle; surfaced to page JS (`matchMedia('(prefers-color-scheme: dark)')`)
     /// and the CSS cascade (`@media (prefers-color-scheme)`).
     is_dark: bool,
+    reduced_motion: bool,
+    contrast: style::ContrastPreference,
+    forced_colors: bool,
+    last_navigation_was_download: bool,
+    file_chooser_handler: Option<embed::FileChooserHandler>,
     /// Cached layout tree so scrolling only re-paints (no re-cascade / re-layout).
     layout_cache: Option<LayoutCache>,
     /// Element scroll offsets already applied to the cached layout tree, in device pixels.

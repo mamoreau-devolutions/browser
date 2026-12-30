@@ -46,6 +46,7 @@ pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'st
     environment::xml::install(scope).map_err(|_| "DOMParser")?;
     environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
     interfaces::install(scope, &global).map_err(|_| "browser interfaces")?;
+    environment::remote::install(scope).map_err(|_| "remote embedder APIs")?;
     environment::cssom::install(scope).map_err(|_| "CSSOM")?;
 
     environment::shadow::install(scope).map_err(|_| "shadow DOM")?;
