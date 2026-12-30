@@ -538,29 +538,176 @@ pub use gateway::GatewayAddress;
 mod issuers;
 mod native_ipfs;
 
+fn accept_language_override() -> &'static std::sync::RwLock<Option<String>> {
+    static LANG: OnceLock<std::sync::RwLock<Option<String>>> = OnceLock::new();
+    LANG.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Overrides the default `Accept-Language` header sent on HTTP requests (when the caller did not
+/// supply an explicit `Accept-Language` header). Pass `None` to restore `"en-US,en;q=0.9"`.
+pub fn set_accept_language(lang: Option<String>) {
+    let cleaned = lang.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty() && trimmed.len() <= 256).then(|| trimmed.to_owned())
+    });
+    if let Ok(mut guard) = accept_language_override().write() {
+        *guard = cleaned;
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProxyRules {
+    http: Option<String>,
+    https: Option<String>,
+    other: Option<String>,
+    bypass: Vec<String>,
+}
+
+impl ProxyRules {
+    fn parse(server: &str, bypass_list: Option<&str>) -> Self {
+        let is_sep = |c: char| c == ';' || c.is_whitespace();
+        let normalize = |raw: &str, default_scheme: &str| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.contains("://") {
+                Some(trimmed.to_owned())
+            } else {
+                Some(format!("{default_scheme}://{trimmed}"))
+            }
+        };
+        let mut rules = Self::default();
+        for entry in server.split(is_sep).filter(|s| !s.is_empty()) {
+            match entry.split_once('=') {
+                Some((scheme, spec)) => match scheme.to_ascii_lowercase().as_str() {
+                    "http" => rules.http = normalize(spec, "http"),
+                    "https" => rules.https = normalize(spec, "http"),
+                    "socks" | "socks4" => rules.other = normalize(spec, "socks4"),
+                    "socks5" => rules.other = normalize(spec, "socks5"),
+                    _ => {}
+                },
+                None => rules.other = normalize(entry, "http"),
+            }
+        }
+        if let Some(bypass) = bypass_list {
+            rules.bypass = bypass
+                .split(|c| is_sep(c) || c == ',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        rules
+    }
+
+    fn is_bypassed(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.bypass.iter().any(|pattern| {
+            if pattern == "<local>" {
+                !host.contains('.') || host == "localhost" || host == "127.0.0.1" || host == "::1"
+            } else if let Some(suffix) = pattern.strip_prefix("*.") {
+                host == suffix || host.ends_with(&format!(".{suffix}"))
+            } else if let Some(suffix) = pattern.strip_prefix('.') {
+                host == suffix || host.ends_with(pattern)
+            } else {
+                host == *pattern
+            }
+        })
+    }
+
+    fn proxy_for_url(&self, url: &str) -> Option<&str> {
+        let parsed = wurl::Url::parse(url).ok()?;
+        if self.is_bypassed(&parsed.hostname()) {
+            return None;
+        }
+        match parsed.scheme().to_ascii_lowercase().as_str() {
+            "http" => self.http.as_deref().or(self.other.as_deref()),
+            "https" => self.https.as_deref().or(self.other.as_deref()),
+            _ => self.other.as_deref(),
+        }
+    }
+}
+
+struct ProxyState {
+    rules: Option<ProxyRules>,
+    agents: std::collections::HashMap<(String, bool), ureq::Agent>,
+}
+
+fn proxy_state() -> &'static std::sync::RwLock<ProxyState> {
+    static STATE: OnceLock<std::sync::RwLock<ProxyState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::RwLock::new(ProxyState {
+            rules: None,
+            agents: std::collections::HashMap::new(),
+        })
+    })
+}
+
+/// Configures a process-wide Chromium-style `--proxy-server` and optional `--proxy-bypass-list`.
+/// Pass `None` for `server` to restore direct connections.
+pub fn set_proxy(server: Option<String>, bypass_list: Option<String>) {
+    if let Ok(mut guard) = proxy_state().write() {
+        guard.rules = server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| ProxyRules::parse(s, bypass_list.as_deref()));
+        guard.agents.clear();
+    }
+}
+
+fn build_agent(follow_redirects: bool, proxy_spec: Option<&str>) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .resolver(gateway::socket_addresses)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(15))
+        .max_idle_connections_per_host(16);
+    if !follow_redirects {
+        builder = builder.redirects(0);
+    }
+    if let Some(spec) = proxy_spec {
+        if let Ok(proxy) = ureq::Proxy::new(spec) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
+        builder = builder.tls_config(std::sync::Arc::new(cfg));
+    }
+    builder.build()
+}
+
+fn agent_for_url(url: &str, follow_redirects: bool) -> ureq::Agent {
+    let proxy_spec = proxy_state()
+        .read()
+        .ok()
+        .and_then(|state| state.rules.as_ref()?.proxy_for_url(url).map(str::to_owned));
+    if let Some(spec) = proxy_spec {
+        let key = (spec.clone(), follow_redirects);
+        if let Ok(state) = proxy_state().read() {
+            if let Some(cached) = state.agents.get(&key) {
+                return cached.clone();
+            }
+        }
+        let built = build_agent(follow_redirects, Some(&spec));
+        if let Ok(mut state) = proxy_state().write() {
+            state.agents.insert(key, built.clone());
+        }
+        return built;
+    }
+    if follow_redirects {
+        agent().clone()
+    } else {
+        agent_no_redirect().clone()
+    }
+}
+
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
 /// concurrent fetches to the same origin (e.g. a 200+ module graph) reuse connections instead
 /// of each doing its own DNS lookup + handshake — which previously overwhelmed flaky resolvers
 /// ("failed to lookup address") and was slow.
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let mut builder = ureq::AgentBuilder::new()
-            .resolver(gateway::socket_addresses)
-            .timeout_connect(std::time::Duration::from_secs(10))
-            .timeout_read(std::time::Duration::from_secs(15))
-            .max_idle_connections_per_host(16);
-        // Cookies are managed by our own cookie_store() (see cookies_for_document / set_cookie)
-        // so that document.cookie and HTTP requests share the same jar. We intentionally do NOT
-        // call .cookie_store(...) here; we inject the Cookie header and parse Set-Cookie ourselves.
-        // Test-driving env knobs (no effect on normal browsing):
-        //  - `WPT_INSECURE_TLS=1`: explicitly opt in to accepting any server certificate.
-        //  - `WPT_CA_FILE`: trust a specific extra CA (the WPT `tools/certs/cacert.pem`).
-        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
-            builder = builder.tls_config(std::sync::Arc::new(cfg));
-        }
-        builder.build()
-    })
+    AGENT.get_or_init(|| build_agent(true, None))
 }
 
 /// A sibling of [`agent`] configured to NOT follow redirects (`redirects(0)`). ureq's redirect
@@ -568,18 +715,7 @@ fn agent() -> &'static ureq::Agent {
 /// a 3xx then surfaces as a normal 3xx response rather than being transparently followed.
 fn agent_no_redirect() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let mut builder = ureq::AgentBuilder::new()
-            .resolver(gateway::socket_addresses)
-            .timeout_connect(std::time::Duration::from_secs(10))
-            .timeout_read(std::time::Duration::from_secs(15))
-            .max_idle_connections_per_host(16)
-            .redirects(0);
-        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
-            builder = builder.tls_config(std::sync::Arc::new(cfg));
-        }
-        builder.build()
-    })
+    AGENT.get_or_init(|| build_agent(false, None))
 }
 
 // Select AWS-LC explicitly even if another dependency enables a second provider.
@@ -1657,11 +1793,10 @@ fn request_streaming_inner(
                 .into(),
             });
         }
-        let ag = if opts.follow_redirects && !navigation && conditional.is_none() {
-            agent()
-        } else {
-            agent_no_redirect()
-        };
+        let ag = agent_for_url(
+            url,
+            opts.follow_redirects && !navigation && conditional.is_none(),
+        );
         // A default header is sent only when the caller did not set one of its own (case-insensitive)
         // — an author-supplied `Accept` / `Accept-Language` (e.g. an XHR `setRequestHeader`) must be
         // the only such header on the wire, not be shadowed or duplicated by our default.
@@ -1690,7 +1825,11 @@ fn request_streaming_inner(
             );
         }
         if !has("Accept-Language") {
-            req = req.set("Accept-Language", "en-US,en;q=0.9");
+            let lang = accept_language_override()
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
+            req = req.set("Accept-Language", lang.as_deref().unwrap_or("en-US,en;q=0.9"));
         }
         if !cookie_header.is_empty() {
             req = req.set("Cookie", &cookie_header);

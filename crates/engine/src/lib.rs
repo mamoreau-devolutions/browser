@@ -12,7 +12,8 @@ mod font;
 mod frames;
 mod gif;
 mod media;
-pub use media::audio::{AudioOutput, OpenAudio};
+pub mod embed;
+pub use media::audio::{AudioFactory, AudioOutput, OpenAudio};
 pub use media::{PictureInPictureFrame, VideoLayer};
 mod svg;
 mod woff;
@@ -315,7 +316,7 @@ pub struct Engine {
     videos: media::Videos,
     video_waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     background_media: bool,
-    open_audio: Option<OpenAudio>,
+    open_audio: Option<AudioFactory>,
     picture_in_picture_enabled: bool,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,

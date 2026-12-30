@@ -1605,7 +1605,7 @@ impl Engine {
             refresh_images(doc, &base, console, sources, images);
             sources.sprites.refresh(doc, &base, url);
             self.videos
-                .sync(doc, &base, self.open_audio, self.background_media);
+                .sync(doc, &base, self.open_audio.clone(), self.background_media);
         }
         if fonts_changed {
             self.sync_page_measurer();
