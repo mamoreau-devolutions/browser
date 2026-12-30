@@ -219,6 +219,18 @@ impl Engine {
         }
     }
 
+    /// Like `load_page_with_body`, but also fetches the document's `<link rel="icon">` favicon so
+    /// embedders with client-drawn tab strips receive site icons.
+    pub fn load_page_with_icon(
+        &mut self,
+        url: &str,
+        body: Option<&str>,
+        mut preview: impl FnMut(crate::Framebuffer),
+    ) -> i32 {
+        self.prepare_navigation();
+        self.load_url_inner(url, true, Some(&mut preview), None, body)
+    }
+
     /// Returns `true` if the most recent `load_url`/`load_page` handed off its response to the
     /// registered download handler instead of replacing the current document.
     pub fn last_navigation_was_download(&self) -> bool {
@@ -1005,5 +1017,15 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&sample);
+
+        // A page without a beforeunload handler must allow navigation without prompting.
+        let mut plain_path = std::env::temp_dir();
+        plain_path.push(format!("untitled_plain_{}.html", std::process::id()));
+        std::fs::write(&plain_path, "<!doctype html><html><body>Plain</body></html>").unwrap();
+        let before_count = dialogs.lock().unwrap().len();
+        assert_eq!(engine.load_url(&format!("file://{}", plain_path.display())), 0);
+        assert!(engine.fire_beforeunload(false));
+        assert_eq!(dialogs.lock().unwrap().len(), before_count);
+        let _ = std::fs::remove_file(&plain_path);
     }
 }

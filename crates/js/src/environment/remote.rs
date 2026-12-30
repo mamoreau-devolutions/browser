@@ -142,7 +142,6 @@ pub(crate) fn fire_beforeunload(ctx: &mut Ctx, is_reload: bool) -> Js<bool> {
         "beforeunload",
         &[("bubbles", Bool(false)), ("cancelable", Bool(true))],
     )?;
-    ctx.member_set(&ev, "returnValue", Value::str(""))?;
     let g = ctx.global_this();
     let mut needs_prompt = false;
     if let Ok(handler) = ctx.member_get(&g, "onbeforeunload") {
@@ -159,13 +158,9 @@ pub(crate) fn fire_beforeunload(ctx: &mut Ctx, is_reload: bool) -> Js<bool> {
     if !not_prevented {
         needs_prompt = true;
     }
-    if let Ok(rv) = ctx.member_get(&ev, "returnValue") {
-        if !matches!(rv, Undefined | Null | Bool(false)) {
-            if let Ok(s) = ctx.coerce_string(&rv) {
-                if !s.is_empty() {
-                    needs_prompt = true;
-                }
-            }
+    if let Ok(Value::Str(s)) = ctx.member_get(&ev, "returnValue") {
+        if !s.is_empty() {
+            needs_prompt = true;
         }
     }
     if !needs_prompt {
